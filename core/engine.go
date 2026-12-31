@@ -3,11 +3,7 @@ package core
 import (
 	"bufio"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -16,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
 	"strconv"
@@ -67,7 +62,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	if cfg.UDPListen != "" {
-		tlsCfg, err := loadOrGenerateTLS(cfg.TLSCert, cfg.TLSKey)
+		tlsCfg, err := loadOrGenerateTLS(cfg.TLSCert, cfg.TLSKey, cfg.MirrorDest, cfg.ServerNames)
 		if err != nil {
 			return nil, err
 		}
@@ -122,7 +117,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	if cfg.HTTPListen != "" {
-		tlsCfg, err := loadOrGenerateTLS(cfg.TLSCert, cfg.TLSKey)
+		tlsCfg, err := loadOrGenerateTLS(cfg.TLSCert, cfg.TLSKey, cfg.MirrorDest, cfg.ServerNames)
 		if err != nil {
 			return nil, err
 		}
@@ -692,7 +687,7 @@ func DecodeShareLink(link string) (*ClientConfig, error) {
 	return &cfg, nil
 }
 
-func loadOrGenerateTLS(certFile, keyFile string) (*tls.Config, error) {
+func loadOrGenerateTLS(certFile, keyFile, mirrorDest string, serverNames []string) (*tls.Config, error) {
 	if certFile != "" && keyFile != "" {
 		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 		if err != nil {
@@ -701,26 +696,11 @@ func loadOrGenerateTLS(certFile, keyFile string) (*tls.Config, error) {
 		return &tls.Config{Certificates: []tls.Certificate{cert}}, nil
 	}
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, err
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"cdn.mirage.local"},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	cert, err := buildClonedOrEphemeralCert(mirrorDest, serverNames)
 	if err != nil {
 		return nil, err
 	}
 	return &tls.Config{
-		Certificates: []tls.Certificate{{
-			Certificate: [][]byte{der},
-			PrivateKey:  key,
-		}},
+		Certificates: []tls.Certificate{cert},
 	}, nil
 }

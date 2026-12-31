@@ -17,6 +17,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -54,19 +55,9 @@ func NewTCPServer(cfg TCPServerConfig, handler StreamHandler) (*TCPServer, error
 		cfg.Dest = "www.microsoft.com:443"
 	}
 
-	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, err
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     cfg.ServerNames,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &ecKey.PublicKey, ecKey)
+	// Clone real certificate metadata (Subject, Issuer, SANs, Validity) from mirror_dest
+	// so even certificate fields match the target site (3x-ui / REALITY style).
+	tlsCert, err := buildClonedOrEphemeralCert(cfg.Dest, cfg.ServerNames)
 	if err != nil {
 		return nil, err
 	}
@@ -76,15 +67,56 @@ func NewTCPServer(cfg TCPServerConfig, handler StreamHandler) (*TCPServer, error
 		return nil, err
 	}
 	return &TCPServer{
-		cfg:     cfg,
-		privKey: privKey,
-		tlsCert: tls.Certificate{
-			Certificate: [][]byte{der},
-			PrivateKey:  ecKey,
-		},
+		cfg:         cfg,
+		privKey:     privKey,
+		tlsCert:     tlsCert,
 		replayGuard: NewReplayGuard(3 * time.Minute),
 		listener:    ln,
 		handler:     handler,
+	}, nil
+}
+
+func buildClonedOrEphemeralCert(dest string, serverNames []string) (tls.Certificate, error) {
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		NotBefore:    time.Now().Add(-24 * time.Hour),
+		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     serverNames,
+	}
+
+	// Best-effort fetch of real target site's cert metadata (3s timeout)
+	if dest != "" && !strings.HasPrefix(dest, "127.0.0.1:") {
+		d := &net.Dialer{Timeout: 3 * time.Second}
+		if conn, dErr := tls.DialWithDialer(d, "tcp", dest, &tls.Config{InsecureSkipVerify: true}); dErr == nil {
+			state := conn.ConnectionState()
+			if len(state.PeerCertificates) > 0 {
+				realCert := state.PeerCertificates[0]
+				tmpl.Subject = realCert.Subject
+				tmpl.Issuer = realCert.Issuer
+				tmpl.NotBefore = realCert.NotBefore
+				tmpl.NotAfter = realCert.NotAfter
+				if len(realCert.DNSNames) > 0 {
+					tmpl.DNSNames = realCert.DNSNames
+				}
+			}
+			_ = conn.Close()
+		}
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &ecKey.PublicKey, ecKey)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  ecKey,
 	}, nil
 }
 
@@ -142,6 +174,7 @@ func (s *TCPServer) handleConn(ctx context.Context, rawConn net.Conn) {
 	tlsCfg := &tls.Config{
 		Certificates:           []tls.Certificate{s.tlsCert},
 		MinVersion:             tls.VersionTLS13,
+		NextProtos:             []string{"h2", "http/1.1"},
 		SessionTicketsDisabled: true,
 	}
 	tConn := tls.Server(replay, tlsCfg)
