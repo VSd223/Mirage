@@ -1,0 +1,25 @@
+{
+  "listen_addr": "127.0.0.1:10899",
+  "uuid": "YOUR_UUID_HERE",
+  "http_server_addr": "YOUR_SERVER_IP:2083",
+  "http_routes": [
+    {
+      "sni": "",
+      "host": "translate.yandex.ru",
+      "get_paths": ["/api/v1/tr.json/translate", "/api/v1/tr.json/getLangs"],
+      "post_paths": ["/api/v1/tr.json/detect", "/api/v1/tr.json/submit"],
+      "harvest_url": "https://translate.yandex.ru/"
+    },
+    {
+      "sni": "",
+      "host": "strm.yandex.ru",
+      "get_paths": ["/media/hls/seg_1080p.m4s"],
+      "post_paths": ["/api/v1/qoe"]
+    }
+  ],
+  "http_pre_warm": 2,
+  "http_rotate_every": 16,
+  "http_insecure": true,
+  "fingerprint": "chrome106",
+  "padding": true
+}

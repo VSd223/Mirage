@@ -1,0 +1,16 @@
+{
+  "uuid": "YOUR_UUID_HERE",
+  "udp_listen": ":8443",
+  "udp_extra_listens": [":2053", ":2083", ":2087", ":2096"],
+  "psk": "YOUR_POLYMORPH_PSK_HERE",
+  "brutal_mbps": 200,
+  "tls_cert": "",
+  "tls_key": "",
+  "tcp_listen": ":8443",
+  "private_key": "YOUR_X25519_PRIVATE_KEY_HEX",
+  "short_ids": ["YOUR_SHORT_ID_HEX"],
+  "mirror_dest": "www.microsoft.com:443",
+  "server_names": ["www.microsoft.com"],
+  "http_listen": ":2083",
+  "padding": true
+}

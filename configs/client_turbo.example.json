@@ -1,0 +1,25 @@
+{
+  "listen_addr": "127.0.0.1:10899",
+  "uuid": "YOUR_UUID_HERE",
+  "udp_server_addr": "YOUR_SERVER_IP:8443",
+  "hop_addrs": [
+    "YOUR_SERVER_IP:2053",
+    "YOUR_SERVER_IP:2083",
+    "YOUR_SERVER_IP:2087",
+    "YOUR_SERVER_IP:2096"
+  ],
+  "hop_seconds": 20,
+  "sni": "cdn.example.com",
+  "psk": "YOUR_POLYMORPH_PSK_HERE",
+  "brutal_mbps": 250,
+  "udp_insecure": true,
+  "tcp_server_addr": "YOUR_SERVER_IP:8443",
+  "http_server_addr": "YOUR_SERVER_IP:2083",
+  "http_host": "translate.yandex.ru",
+  "http_rotate_every": 16,
+  "http_insecure": true,
+  "public_key": "YOUR_X25519_PUBLIC_KEY_HEX",
+  "short_id": "YOUR_SHORT_ID_HEX",
+  "fingerprint": "chrome106",
+  "padding": true
+}

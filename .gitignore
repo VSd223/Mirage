@@ -1,0 +1,14 @@
+# Sensitive user configs & keys (never commit real server IPs, UUIDs, or private keys)
+server.json
+client.json
+configs/*.json
+!configs/*.example.json
+
+# Compiled binaries & logs
+/mirage
+/mirage.exe
+/mirage-linux
+*.exe
+*.log
+*.pem
+*.key
