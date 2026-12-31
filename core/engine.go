@@ -8,8 +8,10 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -285,7 +287,9 @@ type ClientConfig struct {
 	HTTPRotateEvery uint64     `json:"http_rotate_every,omitempty"`
 	HTTPInsecure    bool       `json:"http_insecure"`
 
-	Padding bool `json:"padding"`
+	RaceDelayMs   int  `json:"race_delay_ms,omitempty"`  // Happy Eyeballs race delay (default 300ms)
+	PaddingFrames int  `json:"padding_frames,omitempty"` // Padded frames count (default 6)
+	Padding       bool `json:"padding"`
 }
 
 type Client struct {
@@ -360,12 +364,13 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 			GetPaths:    cfg.HTTPGetPaths,
 			PostPaths:   cfg.HTTPPostPaths,
 			Routes:      cfg.HTTPRoutes,
-			PreWarmPool: cfg.HTTPPreWarm,
-			RotateEvery: cfg.HTTPRotateEvery,
-			AuthSecret:  c.userUUID[:],
-			Fingerprint: cfg.Fingerprint,
-			Insecure:    cfg.HTTPInsecure,
-			Padding:     cfg.Padding,
+			PreWarmPool:   cfg.HTTPPreWarm,
+			RotateEvery:   cfg.HTTPRotateEvery,
+			AuthSecret:    c.userUUID[:],
+			Fingerprint:   cfg.Fingerprint,
+			Insecure:      cfg.HTTPInsecure,
+			PaddingFrames: cfg.PaddingFrames,
+			Padding:       cfg.Padding,
 		})
 	}
 
@@ -463,7 +468,11 @@ func (c *Client) openStreamFast(ctx context.Context) (io.ReadWriteCloser, error)
 		resCh <- result{st, err}
 	}()
 
-	timer := time.NewTimer(300 * time.Millisecond)
+	raceMs := c.cfg.RaceDelayMs
+	if raceMs <= 0 {
+		raceMs = 300
+	}
+	timer := time.NewTimer(time.Duration(raceMs) * time.Millisecond)
 	defer timer.Stop()
 
 	fbStarted := false
@@ -656,6 +665,31 @@ func handleSOCKS5Handshake(r *bufio.Reader, w io.Writer) (string, uint16, func()
 		return err
 	}
 	return strings.TrimSpace(host), port, respondOK, nil
+}
+
+// EncodeShareLink encodes a ClientConfig into a portable mirage:// link.
+func EncodeShareLink(cfg ClientConfig) (string, error) {
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return "", err
+	}
+	return "mirage://" + base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// DecodeShareLink decodes a mirage:// link back into a ClientConfig.
+func DecodeShareLink(link string) (*ClientConfig, error) {
+	if !strings.HasPrefix(link, "mirage://") {
+		return nil, errors.New("invalid mirage:// link")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(link, "mirage://"))
+	if err != nil {
+		return nil, err
+	}
+	var cfg ClientConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
 }
 
 func loadOrGenerateTLS(certFile, keyFile string) (*tls.Config, error) {

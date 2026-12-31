@@ -45,9 +45,28 @@ func main() {
 		serverIP := fs.String("ip", "YOUR_SERVER_IP", "Public IP or domain of your VPS")
 		mirror := fs.String("mirror", "www.microsoft.com:443", "Mirror target host:port for active probe defense")
 		sni := fs.String("sni", "www.microsoft.com", "TLS SNI")
-		fp := fs.String("fp", "random", "uTLS fingerprint: chrome, firefox, safari, ios, random")
+		fp := fs.String("fp", "random", "uTLS fingerprint: chrome106, firefox, safari, ios, random")
 		_ = fs.Parse(os.Args[2:])
 		runInit(*serverIP, *mirror, *sni, *fp)
+	case "panel":
+		fs := flag.NewFlagSet("panel", flag.ExitOnError)
+		listen := fs.String("listen", "127.0.0.1:20530", "Web constructor listen address")
+		_ = fs.Parse(os.Args[2:])
+		runPanel(*listen)
+	case "import":
+		fs := flag.NewFlagSet("import", flag.ExitOnError)
+		link := fs.String("link", "", "mirage:// share link")
+		out := fs.String("out", "client.custom.json", "Output client config path")
+		_ = fs.Parse(os.Args[2:])
+		cfg, err := core.DecodeShareLink(*link)
+		if err != nil {
+			log.Fatalf("import failed: %v", err)
+		}
+		b, _ := json.MarshalIndent(cfg, "", "  ")
+		if err := os.WriteFile(*out, b, 0600); err != nil {
+			log.Fatalf("write %s: %v", *out, err)
+		}
+		fmt.Printf("Imported config to %s\n", *out)
 	default:
 		printUsage()
 		os.Exit(1)
@@ -60,6 +79,8 @@ func printUsage() {
 	fmt.Println("Usage:")
 	fmt.Println("  mirage keygen               Generate UUID, X25519 keys, ShortID, Polymorph PSK")
 	fmt.Println("  mirage init [-ip VPS_IP]    Generate paired server.json and client.json")
+	fmt.Println("  mirage panel [-listen addr] Launch 3x-ui-style Web Constructor UI")
+	fmt.Println("  mirage import -link mirage://... [-out client.custom.json]")
 	fmt.Println("  mirage server -c server.json")
 	fmt.Println("  mirage client -c client.json")
 }

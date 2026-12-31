@@ -12,13 +12,16 @@ import (
 	"time"
 )
 
-// SNIRoute binds a specific TLS SNI, HTTP Host, and matching GET/POST paths (#1, #2).
+// SNIRoute binds a specific TLS SNI, HTTP Host, custom headers, query params, and GET/POST paths (#1, #2).
 type SNIRoute struct {
-	SNI        string   `json:"sni"`
-	Host       string   `json:"host"`
-	GetPaths   []string `json:"get_paths"`
-	PostPaths  []string `json:"post_paths"`
-	HarvestURL string   `json:"harvest_url,omitempty"` // #3: optional white site URL to harvest real asset paths
+	SNI        string            `json:"sni"`
+	Host       string            `json:"host"`
+	GetPaths   []string          `json:"get_paths"`
+	PostPaths  []string          `json:"post_paths"`
+	Query      string            `json:"query,omitempty"`       // Custom query params, e.g. "srv=tr-text&lang=en-ru"
+	UserAgent  string            `json:"user_agent,omitempty"`  // Custom User-Agent override
+	Headers    map[string]string `json:"headers,omitempty"`     // Arbitrary extra HTTP headers
+	HarvestURL string            `json:"harvest_url,omitempty"` // #3: optional white site URL to harvest real asset paths
 }
 
 type routeState struct {

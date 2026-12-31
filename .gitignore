@@ -1,6 +1,8 @@
 # Sensitive user configs & keys (never commit real server IPs, UUIDs, or private keys)
 server.json
 client.json
+server.custom.json
+client.custom.json
 configs/*.json
 !configs/*.example.json
 

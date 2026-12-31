@@ -282,7 +282,8 @@ type HTTPClientConfig struct {
 	AuthSecret  []byte
 	Fingerprint string
 	Insecure    bool
-	Padding     bool
+	PaddingFrames int // Custom padded frames count (0 = default 6)
+	Padding       bool
 }
 
 type HTTPClient struct {
@@ -486,16 +487,28 @@ func (c *HTTPClient) OpenStream(ctx context.Context) (io.ReadWriteCloser, error)
 	getPath := pickRandomPath(route.GetPaths)
 	postPath := pickRandomPath(route.PostPaths)
 
-	getURL := fmt.Sprintf("https://%s:443%s?id=%s&srv=tr-text&lang=en-ru", sniAuthority, getPath, streamID)
+	queryStr := route.Query
+	if queryStr == "" {
+		queryStr = "srv=tr-text&lang=en-ru"
+	}
+	ua := route.UserAgent
+	if ua == "" {
+		ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+	}
+
+	getURL := fmt.Sprintf("https://%s:443%s?id=%s&%s", sniAuthority, getPath, streamID, queryStr)
 	getReq, err := http.NewRequestWithContext(context.WithoutCancel(ctx), http.MethodGet, getURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	getReq.Host = reqHost
-	getReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
+	getReq.Header.Set("User-Agent", ua)
 	getReq.Header.Set("Origin", origin)
 	getReq.Header.Set("Referer", origin+"/")
 	getReq.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8")
+	for k, v := range route.Headers {
+		getReq.Header.Set(k, v)
+	}
 	getReq.Header.Set(httpAuthHdr, token)
 	getReq.Header.Set(httpPadHdr, randomHexPad(48))
 	c.attachCookies(reqHost, getReq)
@@ -514,7 +527,7 @@ func (c *HTTPClient) OpenStream(ctx context.Context) (io.ReadWriteCloser, error)
 	c.routes.MarkOK(routeIdx)
 
 	upR, upW := io.Pipe()
-	postURL := fmt.Sprintf("https://%s:443%s?id=%s&srv=tr-text", sniAuthority, postPath, streamID)
+	postURL := fmt.Sprintf("https://%s:443%s?id=%s&%s", sniAuthority, postPath, streamID, queryStr)
 	postReq, err := http.NewRequest(http.MethodPost, postURL, upR)
 	if err != nil {
 		_ = getResp.Body.Close()
@@ -523,10 +536,13 @@ func (c *HTTPClient) OpenStream(ctx context.Context) (io.ReadWriteCloser, error)
 		return nil, err
 	}
 	postReq.Host = reqHost
-	postReq.Header.Set("User-Agent", getReq.Header.Get("User-Agent"))
+	postReq.Header.Set("User-Agent", ua)
 	postReq.Header.Set("Origin", origin)
 	postReq.Header.Set("Referer", origin+"/")
 	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for k, v := range route.Headers {
+		postReq.Header.Set(k, v)
+	}
 	postReq.Header.Set(httpAuthHdr, token)
 	postReq.Header.Set(httpPadHdr, randomHexPad(32))
 	c.attachCookies(reqHost, postReq)
@@ -545,7 +561,11 @@ func (c *HTTPClient) OpenStream(ctx context.Context) (io.ReadWriteCloser, error)
 		upWriter: upW,
 	}
 	if c.cfg.Padding {
-		rw = NewPaddedConn(rw, DefaultMaxPaddedFrames)
+		frames := c.cfg.PaddingFrames
+		if frames <= 0 {
+			frames = DefaultMaxPaddedFrames
+		}
+		rw = NewPaddedConn(rw, frames)
 	}
 	return rw, nil
 }
