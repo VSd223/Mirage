@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"io"
 	"net"
@@ -119,6 +120,72 @@ func TestRouteManagerQuarantineAndSelection(t *testing.T) {
 	}
 	if !seen0 {
 		t.Fatal("expected route 0 to be selectable again after MarkOK")
+	}
+}
+
+func TestDirectByeDPITLSRecordSplitAndAuto(t *testing.T) {
+	cert, err := buildClonedOrEphemeralCert("", []string{"youtube.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	for _, strat := range []ByeDPIStrategy{StratTLSRecSNI, StratCombo, StratAuto} {
+		t.Run(string(strat), func(t *testing.T) {
+			dp, err := NewDirectProxy(DirectConfig{
+				ListenAddr: "127.0.0.1:0",
+				Strategy:   strat,
+				SplitDelay: 1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() { _ = dp.Serve(ctx) }()
+			defer dp.Close()
+
+			dialer, err := proxy.SOCKS5("tcp", dp.Addr().String(), nil, proxy.Direct)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := dialer.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc := tls.Client(raw, &tls.Config{ServerName: "youtube.com", InsecureSkipVerify: true})
+			defer tc.Close()
+			if err := tc.Handshake(); err != nil {
+				t.Fatalf("TLS handshake via %s failed: %v", strat, err)
+			}
+			msg := []byte("HELLO_BYEDPI_DIRECT")
+			if _, err := tc.Write(msg); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, len(msg))
+			if _, err := io.ReadFull(tc, buf); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(buf, msg) {
+				t.Fatalf("echo mismatch")
+			}
+		})
 	}
 }
 

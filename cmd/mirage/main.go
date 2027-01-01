@@ -67,6 +67,19 @@ func main() {
 			log.Fatalf("write %s: %v", *out, err)
 		}
 		fmt.Printf("Imported config to %s\n", *out)
+	case "direct":
+		fs := flag.NewFlagSet("direct", flag.ExitOnError)
+		listen := fs.String("listen", "127.0.0.1:10899", "Local SOCKS5/HTTP proxy address")
+		strat := fs.String("strategy", "auto", "ByeDPI strategy: "+core.FormatStrategyList())
+		delay := fs.Int("delay", 2, "TCP split delay in ms")
+		_ = fs.Parse(os.Args[2:])
+		runDirect(*listen, *strat, *delay)
+	case "probe":
+		fs := flag.NewFlagSet("probe", flag.ExitOnError)
+		target := fs.String("target", "youtube.com:443", "Target host:port to test availability & ping")
+		_ = fs.Parse(os.Args[2:])
+		res := core.ProbeByeDPIStrategies(context.Background(), *target)
+		core.PrintProbeReport(*target, res)
 	default:
 		printUsage()
 		os.Exit(1)
@@ -80,6 +93,8 @@ func printUsage() {
 	fmt.Println("  mirage keygen               Generate UUID, X25519 keys, ShortID, Polymorph PSK")
 	fmt.Println("  mirage init [-ip VPS_IP]    Generate paired server.json and client.json")
 	fmt.Println("  mirage panel [-listen addr] Launch 3x-ui-style Web Constructor UI")
+	fmt.Println("  mirage direct [-strategy auto] Hostless ByeDPI-style local DPI bypass (no VPS needed)")
+	fmt.Println("  mirage probe [-target host:443] Test ByeDPI strategy availability & ping")
 	fmt.Println("  mirage import -link mirage://... [-out client.custom.json]")
 	fmt.Println("  mirage server -c server.json")
 	fmt.Println("  mirage client -c client.json")
@@ -126,6 +141,22 @@ func runClient(cfgPath string) {
 
 	if err := cli.Serve(ctx); err != nil {
 		log.Fatalf("client error: %v", err)
+	}
+}
+
+func runDirect(listenAddr, strat string, delayMs int) {
+	dp, err := core.NewDirectProxy(core.DirectConfig{
+		ListenAddr: listenAddr,
+		Strategy:   core.ByeDPIStrategy(strat),
+		SplitDelay: delayMs,
+	})
+	if err != nil {
+		log.Fatalf("init direct byedpi: %v", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := dp.Serve(ctx); err != nil {
+		log.Fatalf("direct error: %v", err)
 	}
 }
 
