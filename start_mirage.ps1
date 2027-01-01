@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("turbo", "voip", "xhttp", "download", "video", "stealth", "mobile")]
+    [ValidateSet("turbo", "voip", "xhttp", "download", "video", "stealth", "mobile", "direct")]
     [string]$Profile = "turbo",
     [switch]$SystemProxy
 )
@@ -15,6 +15,7 @@ $ConfigMap = @{
     "video"    = Join-Path $Root "configs\client_video.json"
     "stealth"  = Join-Path $Root "configs\client_stealth_tcp.json"
     "mobile"   = Join-Path $Root "configs\client_mobile_udp.json"
+    "direct"   = Join-Path $Root "configs\client_direct_byedpi.json"
 }
 
 $CfgPath = $ConfigMap[$Profile]

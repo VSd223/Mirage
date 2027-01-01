@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
-	"crypto/tls"
 	"encoding/hex"
 	"io"
 	"net"
@@ -123,70 +122,46 @@ func TestRouteManagerQuarantineAndSelection(t *testing.T) {
 	}
 }
 
-func TestDirectByeDPITLSRecordSplitAndAuto(t *testing.T) {
-	cert, err := buildClonedOrEphemeralCert("", []string{"youtube.com"})
-	if err != nil {
-		t.Fatal(err)
+func TestDirectDPISplitTLSAndHTTPMod(t *testing.T) {
+	ch := buildMinimalClientHello("blocked.example.com")
+	split := splitTLSRecord(ch, 20)
+	if len(split) != len(ch)+5 {
+		t.Fatalf("expected +5 bytes for second TLS record header, got %d vs %d", len(split), len(ch))
 	}
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
-	if err != nil {
-		t.Fatal(err)
+	if split[0] != 0x16 || split[5+20] != 0x16 {
+		t.Fatalf("expected two valid 0x16 TLS record headers")
 	}
-	defer ln.Close()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				_, _ = io.Copy(conn, conn)
-			}(c)
-		}
-	}()
 
-	for _, strat := range []ByeDPIStrategy{StratTLSRecSNI, StratCombo, StratAuto} {
-		t.Run(string(strat), func(t *testing.T) {
-			dp, err := NewDirectProxy(DirectConfig{
-				ListenAddr: "127.0.0.1:0",
-				Strategy:   strat,
-				SplitDelay: 1,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			go func() { _ = dp.Serve(ctx) }()
-			defer dp.Close()
-
-			dialer, err := proxy.SOCKS5("tcp", dp.Addr().String(), nil, proxy.Direct)
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw, err := dialer.Dial("tcp", ln.Addr().String())
-			if err != nil {
-				t.Fatal(err)
-			}
-			tc := tls.Client(raw, &tls.Config{ServerName: "youtube.com", InsecureSkipVerify: true})
-			defer tc.Close()
-			if err := tc.Handshake(); err != nil {
-				t.Fatalf("TLS handshake via %s failed: %v", strat, err)
-			}
-			msg := []byte("HELLO_BYEDPI_DIRECT")
-			if _, err := tc.Write(msg); err != nil {
-				t.Fatal(err)
-			}
-			buf := make([]byte, len(msg))
-			if _, err := io.ReadFull(tc, buf); err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(buf, msg) {
-				t.Fatalf("echo mismatch")
-			}
-		})
+	httpReq := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	mutated := mutateHTTPHeaderCase(httpReq)
+	if !bytes.Contains(mutated, []byte("hOsT: example.com")) {
+		t.Fatalf("expected mutated hOsT header, got %q", string(mutated))
 	}
+}
+
+func TestDirectDPIServerlessEndToEnd(t *testing.T) {
+	echoAddr, stopEcho := startEchoTarget(t)
+	defer stopEcho()
+
+	// No UUID and no remote VPS server configured — pure ByeDPI Direct mode
+	cli, err := NewClient(ClientConfig{
+		ListenAddr: "127.0.0.1:0",
+		DirectDPI: &DirectDPIConfig{
+			Enabled:      true,
+			Strategies:   []string{"tlsrec+split", "split"},
+			SplitDelayMs: 1,
+			ModHTTP:      true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient direct_dpi: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = cli.Serve(ctx) }()
+	defer cli.Close()
+
+	assertSOCKS5Echo(t, cli.Addr().String(), echoAddr)
 }
 
 func startEchoTarget(t *testing.T) (string, func()) {

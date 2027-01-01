@@ -1,0 +1,18 @@
+{
+  "listen_addr": "127.0.0.1:10899",
+  "direct_dpi": {
+    "enabled": true,
+    "strategies": [
+      "tlsrec+split",
+      "split",
+      "fake_ttl+tlsrec"
+    ],
+    "split_pos": 0,
+    "split_delay_ms": 2,
+    "tlsrec_split": 0,
+    "fake_ttl": 3,
+    "fake_sni": "vk.com",
+    "mod_http": true,
+    "block_quic": true
+  }
+}

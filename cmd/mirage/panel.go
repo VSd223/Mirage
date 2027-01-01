@@ -12,6 +12,8 @@ import (
 )
 
 type panelBuildReq struct {
+	DirectOnly     bool            `json:"direct_only"`
+	DirectDPI      core.DirectDPIConfig `json:"direct_dpi"`
 	ServerIP       string          `json:"server_ip"`
 	LocalListen    string          `json:"local_listen"`
 	EnableUDP      bool            `json:"enable_udp"`
@@ -59,11 +61,35 @@ func runPanel(listenAddr string) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if req.ServerIP == "" {
-			req.ServerIP = "YOUR_SERVER_IP"
-		}
 		if req.LocalListen == "" {
 			req.LocalListen = "127.0.0.1:10899"
+		}
+
+		if req.DirectOnly {
+			req.DirectDPI.Enabled = true
+			cli := core.ClientConfig{
+				ListenAddr: req.LocalListen,
+				DirectDPI:  &req.DirectDPI,
+			}
+			cBytes, _ := json.MarshalIndent(cli, "", "  ")
+			link, _ := core.EncodeShareLink(cli)
+			savedMsg := ""
+			if req.SaveToDisk {
+				_ = os.WriteFile("client.custom.json", cBytes, 0600)
+				savedMsg = "Сохранено в client.custom.json (Сервер не требуется!)"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(panelBuildResp{
+				ServerJSON: "// Режим ByeDPI Direct: сервер (VPS) не требуется!",
+				ClientJSON: string(cBytes),
+				ShareLink:  link,
+				SavedMsg:   savedMsg,
+			})
+			return
+		}
+
+		if req.ServerIP == "" {
+			req.ServerIP = "YOUR_SERVER_IP"
 		}
 
 		id, priv, pub, sid, psk := generateKeys()
@@ -198,17 +224,48 @@ const panelHTML = `<!DOCTYPE html>
 <body>
 <div class="wrap">
   <h1>MIRAGE v1 — Конструктор кастомного протокола</h1>
-  <div class="sub">Настрой транспорты, мульти-SNI, пути, заголовки, персоны, паддинг и тайминги без ограничений шаблонов</div>
+  <div class="sub">Настрой серверный туннель (VPS) или режим без сервера (ByeDPI Direct — прямой пинг без IP хоста)</div>
 
+  <div class="card">
+    <div class="row" style="align-items:center">
+      <div>
+        <label>Режим работы</label>
+        <select id="mode_select" onchange="toggleMode()">
+          <option value="vps">Серверный туннель (VPS: Phantom-UDP / SplitHTTP / Mirror-TLS)</option>
+          <option value="direct">Без сервера — ByeDPI Direct (без IP хоста, прямой пинг)</option>
+        </select>
+      </div>
+      <div><label>Локальный прокси (ПК)</label><input id="local_listen" value="127.0.0.1:10899"></div>
+    </div>
+  </div>
+
+  <div id="direct_section" class="card" style="display:none">
+    <h2>ByeDPI Direct (Без VPS — локальный обход DPI/ТСПУ)</h2>
+    <div class="row">
+      <div><label>Цепочка стратегий (через запятую, авто-перебор)</label><input id="dpi_strategies" value="tlsrec+split, split, fake_ttl+tlsrec"></div>
+      <div><label>Fake SNI для приманки</label><input id="dpi_fake_sni" value="vk.com"></div>
+    </div>
+    <div class="row">
+      <div><label>Split позиция (0 = середина SNI)</label><input id="dpi_split_pos" type="number" value="0"></div>
+      <div><label>Split пауза (мс)</label><input id="dpi_split_delay" type="number" value="2"></div>
+      <div><label>TLSRec срез (0 = середина SNI)</label><input id="dpi_tlsrec_split" type="number" value="0"></div>
+      <div><label>Fake TTL</label><input id="dpi_fake_ttl" type="number" value="3"></div>
+    </div>
+    <div class="row">
+      <div><label class="chk"><input type="checkbox" id="dpi_mod_http" checked> HTTP Mod (Host &rarr; hOsT)</label></div>
+      <div><label class="chk"><input type="checkbox" id="dpi_block_quic" checked> Блокировать QUIC (перевод в TCP+TLS)</label></div>
+    </div>
+  </div>
+
+  <div id="vps_section">
   <div class="grid">
     <div class="card">
       <h2>1. Основные параметры и Хост</h2>
       <div class="row">
-        <div><label>IP / Домен сервера (VPS)</label><input id="server_ip" value="95.182.122.116"></div>
-        <div><label>Локальный прокси (ПК)</label><input id="local_listen" value="127.0.0.1:10899"></div>
+        <div><label>IP / Домен сервера (VPS)</label><input id="server_ip" value="YOUR_SERVER_IP"></div>
+        <div><label>Happy Eyeballs задержка (мс)</label><input id="race_delay_ms" type="number" value="300"></div>
       </div>
       <div class="row">
-        <div><label>Happy Eyeballs задержка (мс)</label><input id="race_delay_ms" type="number" value="300"></div>
         <div><label>TLS Fingerprint (uTLS)</label>
           <select id="fingerprint">
             <option value="chrome106">chrome106 (без ECH, макс. совместимость)</option>
@@ -262,6 +319,7 @@ const panelHTML = `<!DOCTYPE html>
     </div>
     <div id="routes"></div>
     <button class="sec" onclick="addRoute()">+ Добавить SNI маршрут</button>
+  </div>
   </div>
 
   <div class="card">
@@ -324,8 +382,27 @@ function addRoute() {
   renderRoutes();
 }
 
+function toggleMode() {
+  const isDirect = document.getElementById("mode_select").value === "direct";
+  document.getElementById("direct_section").style.display = isDirect ? "block" : "none";
+  document.getElementById("vps_section").style.display = isDirect ? "none" : "block";
+}
+
 async function buildConfigs() {
+  const isDirect = document.getElementById("mode_select").value === "direct";
   const body = {
+    direct_only: isDirect,
+    direct_dpi: {
+      enabled: isDirect,
+      strategies: document.getElementById("dpi_strategies").value.split(",").map(s=>s.trim()).filter(Boolean),
+      split_pos: parseInt(document.getElementById("dpi_split_pos").value || "0"),
+      split_delay_ms: parseInt(document.getElementById("dpi_split_delay").value || "2"),
+      tlsrec_split: parseInt(document.getElementById("dpi_tlsrec_split").value || "0"),
+      fake_ttl: parseInt(document.getElementById("dpi_fake_ttl").value || "3"),
+      fake_sni: document.getElementById("dpi_fake_sni").value,
+      mod_http: document.getElementById("dpi_mod_http").checked,
+      block_quic: document.getElementById("dpi_block_quic").checked
+    },
     server_ip: document.getElementById("server_ip").value,
     local_listen: document.getElementById("local_listen").value,
     enable_udp: document.getElementById("enable_udp").checked,

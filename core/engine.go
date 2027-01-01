@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -254,8 +255,10 @@ func (s *Server) handleStream(ctx context.Context, stream io.ReadWriteCloser) {
 }
 
 type ClientConfig struct {
-	ListenAddr string `json:"listen_addr"` // e.g. "127.0.0.1:10808"
-	UUID       string `json:"uuid"`
+	Name          string `json:"name,omitempty"`
+	TransportMode string `json:"transport_mode,omitempty"` // "auto", "udp", "http", "tcp"
+	ListenAddr    string `json:"listen_addr"`              // e.g. "127.0.0.1:10808"
+	UUID          string `json:"uuid"`
 
 	UDPServerAddr string   `json:"udp_server_addr"`
 	HopAddrs      []string `json:"hop_addrs,omitempty"`
@@ -282,29 +285,53 @@ type ClientConfig struct {
 	HTTPRotateEvery uint64     `json:"http_rotate_every,omitempty"`
 	HTTPInsecure    bool       `json:"http_insecure"`
 
-	RaceDelayMs   int  `json:"race_delay_ms,omitempty"`  // Happy Eyeballs race delay (default 300ms)
-	PaddingFrames int  `json:"padding_frames,omitempty"` // Padded frames count (default 6)
-	Padding       bool `json:"padding"`
+	RaceDelayMs    int               `json:"race_delay_ms,omitempty"`  // Happy Eyeballs race delay (default 150ms)
+	PaddingFrames  int               `json:"padding_frames,omitempty"` // Padded frames count (default 6)
+	Padding        bool              `json:"padding"`
+	PaddingBytes   string            `json:"padding_bytes,omitempty"`    // e.g. "100-1000"
+	Security       string            `json:"security,omitempty"`         // "reality", "tls", "none"
+	ALPN           []string          `json:"alpn,omitempty"`             // e.g. ["h2", "http/1.1"]
+	TLSMinVersion  string            `json:"tls_min_version,omitempty"`  // "1.2" or "1.3"
+	TLSMaxVersion  string            `json:"tls_max_version,omitempty"`  // "1.2" or "1.3"
+	Headers        map[string]string `json:"headers,omitempty"`          // Custom HTTP headers
+	UDPIdleTimeout int               `json:"udp_idle_timeout,omitempty"` // UDP idle timeout in seconds
+	UDPMask        string            `json:"udp_mask,omitempty"`         // "polymorph", "quic", "voip"
+	DirectDPI      *DirectDPIConfig  `json:"direct_dpi,omitempty"`       // Serverless ByeDPI mode (no VPS IP needed)
 }
 
 type Client struct {
-	cfg        ClientConfig
-	userUUID   [16]byte
-	listener   net.Listener
-	udpClient  *UDPClient
-	tcpClient  *TCPClient
-	httpClient *HTTPClient
+	cfg           ClientConfig
+	userUUID      [16]byte
+	listener      net.Listener
+	udpClient     *UDPClient
+	tcpClient     *TCPClient
+	httpClient    *HTTPClient
+	directDPI     *DirectDPIDialer
+	bytesUp       atomic.Int64
+	bytesDown     atomic.Int64
+	activeConns   atomic.Int64
+	lastTransport atomic.Value
+}
+
+// Stats returns live traffic and transport statistics for the client.
+func (c *Client) Stats() (bytesUp, bytesDown, activeConns int64, lastTransport string) {
+	t, _ := c.lastTransport.Load().(string)
+	return c.bytesUp.Load(), c.bytesDown.Load(), c.activeConns.Load(), t
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
-	parsedUUID, err := uuid.Parse(cfg.UUID)
-	if err != nil {
-		return nil, fmt.Errorf("invalid uuid: %w", err)
-	}
-
 	c := &Client{
-		cfg:      cfg,
-		userUUID: [16]byte(parsedUUID),
+		cfg: cfg,
+	}
+	if cfg.UUID != "" {
+		parsedUUID, err := uuid.Parse(cfg.UUID)
+		if err != nil {
+			return nil, fmt.Errorf("invalid uuid: %w", err)
+		}
+		c.userUUID = [16]byte(parsedUUID)
+	}
+	if cfg.DirectDPI != nil && cfg.DirectDPI.Enabled {
+		c.directDPI = NewDirectDPIDialer(*cfg.DirectDPI)
 	}
 
 	if cfg.UDPServerAddr != "" {
@@ -369,8 +396,13 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		})
 	}
 
-	if c.udpClient == nil && c.tcpClient == nil && c.httpClient == nil {
-		return nil, errors.New("at least one of udp_server_addr, tcp_server_addr, or http_server_addr must be set")
+	if c.udpClient == nil && c.tcpClient == nil && c.httpClient == nil && c.directDPI == nil {
+		return nil, errors.New("at least one transport or direct_dpi must be configured")
+	}
+
+	hasRemote := c.udpClient != nil || c.tcpClient != nil || c.httpClient != nil
+	if hasRemote && cfg.UUID == "" {
+		return nil, errors.New("uuid is required when using remote server transports")
 	}
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
@@ -386,8 +418,13 @@ func (c *Client) Addr() net.Addr {
 }
 
 func (c *Client) Serve(ctx context.Context) error {
-	log.Printf("[MirageClient] SOCKS5/HTTP proxy listening on %s (fp=%s, padding=%v, happy_eyeballs=300ms)",
-		c.listener.Addr(), c.cfg.Fingerprint, c.cfg.Padding)
+	if c.directDPI != nil && c.udpClient == nil && c.tcpClient == nil && c.httpClient == nil {
+		log.Printf("[MirageClient] ByeDPI Direct Mode listening on %s (no VPS, strategies=%v)",
+			c.listener.Addr(), c.directDPI.strategies)
+	} else {
+		log.Printf("[MirageClient] SOCKS5/HTTP proxy listening on %s (fp=%s, padding=%v, happy_eyeballs=300ms)",
+			c.listener.Addr(), c.cfg.Fingerprint, c.cfg.Padding)
+	}
 
 	if c.httpClient != nil {
 		c.httpClient.StartBackground(ctx)
@@ -430,29 +467,70 @@ func (c *Client) Close() error {
 	return errors.Join(errs...)
 }
 
-// openStreamFast uses Happy Eyeballs racing: tries Phantom-UDP first, and if it
+// openStreamFast uses Happy Eyeballs racing (or explicit TransportMode): tries Phantom-UDP first, and if it
 // doesn't establish within 300ms, races the fallback (SplitHTTP or Mirror-TLS) in parallel.
 func (c *Client) openStreamFast(ctx context.Context) (io.ReadWriteCloser, error) {
-	fallbackOpen := func(fCtx context.Context) (io.ReadWriteCloser, error) {
+	switch strings.ToLower(strings.TrimSpace(c.cfg.TransportMode)) {
+	case "udp", "phantom-udp":
+		if c.udpClient == nil {
+			return nil, errors.New("udp transport is not configured")
+		}
+		st, err := c.udpClient.OpenStream(ctx)
+		if err == nil {
+			c.lastTransport.Store("Phantom-UDP")
+		}
+		return st, err
+	case "http", "splithttp":
+		if c.httpClient == nil {
+			return nil, errors.New("http transport is not configured")
+		}
+		st, err := c.httpClient.OpenStream(ctx)
+		if err == nil {
+			c.lastTransport.Store("SplitHTTP")
+		}
+		return st, err
+	case "tcp", "mirror-tls":
+		if c.tcpClient == nil {
+			return nil, errors.New("tcp transport is not configured")
+		}
+		st, err := c.tcpClient.OpenStream(ctx)
+		if err == nil {
+			c.lastTransport.Store("Mirror-TLS")
+		}
+		return st, err
+	}
+
+	fallbackOpen := func(fCtx context.Context) (io.ReadWriteCloser, string, error) {
 		if c.httpClient != nil {
-			return c.httpClient.OpenStream(fCtx)
+			st, err := c.httpClient.OpenStream(fCtx)
+			return st, "SplitHTTP", err
 		}
 		if c.tcpClient != nil {
-			return c.tcpClient.OpenStream(fCtx)
+			st, err := c.tcpClient.OpenStream(fCtx)
+			return st, "Mirror-TLS", err
 		}
-		return nil, errors.New("no fallback transport")
+		return nil, "", errors.New("no fallback transport")
 	}
 
 	if c.udpClient != nil && c.tcpClient == nil && c.httpClient == nil {
-		return c.udpClient.OpenStream(ctx)
+		st, err := c.udpClient.OpenStream(ctx)
+		if err == nil {
+			c.lastTransport.Store("Phantom-UDP")
+		}
+		return st, err
 	}
 	if c.udpClient == nil {
-		return fallbackOpen(ctx)
+		st, name, err := fallbackOpen(ctx)
+		if err == nil {
+			c.lastTransport.Store(name)
+		}
+		return st, err
 	}
 
 	type result struct {
-		st  io.ReadWriteCloser
-		err error
+		st   io.ReadWriteCloser
+		name string
+		err  error
 	}
 	resCh := make(chan result, 2)
 	raceCtx, cancel := context.WithCancel(ctx)
@@ -460,12 +538,12 @@ func (c *Client) openStreamFast(ctx context.Context) (io.ReadWriteCloser, error)
 
 	go func() {
 		st, err := c.udpClient.OpenStream(raceCtx)
-		resCh <- result{st, err}
+		resCh <- result{st, "Phantom-UDP", err}
 	}()
 
 	raceMs := c.cfg.RaceDelayMs
 	if raceMs <= 0 {
-		raceMs = 300
+		raceMs = 150
 	}
 	timer := time.NewTimer(time.Duration(raceMs) * time.Millisecond)
 	defer timer.Stop()
@@ -477,8 +555,8 @@ func (c *Client) openStreamFast(ctx context.Context) (io.ReadWriteCloser, error)
 		}
 		fbStarted = true
 		go func() {
-			st, err := fallbackOpen(raceCtx)
-			resCh <- result{st, err}
+			st, name, err := fallbackOpen(raceCtx)
+			resCh <- result{st, name, err}
 		}()
 	}
 
@@ -489,6 +567,7 @@ func (c *Client) openStreamFast(ctx context.Context) (io.ReadWriteCloser, error)
 		case res := <-resCh:
 			pending--
 			if res.err == nil {
+				c.lastTransport.Store(res.name)
 				return res.st, nil
 			}
 			firstErr = res.err
@@ -509,6 +588,28 @@ func (c *Client) openStreamFast(ctx context.Context) (io.ReadWriteCloser, error)
 			return nil, ctx.Err()
 		}
 	}
+}
+
+type countingConn struct {
+	net.Conn
+	up   *atomic.Int64
+	down *atomic.Int64
+}
+
+func (cc *countingConn) Read(p []byte) (int, error) {
+	n, err := cc.Conn.Read(p)
+	if n > 0 {
+		cc.up.Add(int64(n))
+	}
+	return n, err
+}
+
+func (cc *countingConn) Write(p []byte) (int, error) {
+	n, err := cc.Conn.Write(p)
+	if n > 0 {
+		cc.down.Add(int64(n))
+	}
+	return n, err
 }
 
 func (c *Client) handleLocalConn(ctx context.Context, conn net.Conn) {
@@ -556,6 +657,33 @@ func (c *Client) handleLocalConn(ctx context.Context, conn net.Conn) {
 		}
 	}
 
+	// Serverless ByeDPI Direct Mode (no remote VPS)
+	if c.directDPI != nil && c.udpClient == nil && c.tcpClient == nil && c.httpClient == nil {
+		c.lastTransport.Store("byedpi-direct")
+		c.activeConns.Add(1)
+		defer c.activeConns.Add(-1)
+		targetConn, err := c.directDPI.Dial(ctx, host, port)
+		if err != nil {
+			log.Printf("[MirageClient] direct dial %s:%d failed: %v", host, port, err)
+			return
+		}
+		defer targetConn.Close()
+		if err := respondOK(); err != nil {
+			return
+		}
+		if br.Buffered() > 0 {
+			buf := make([]byte, br.Buffered())
+			if _, err := io.ReadFull(br, buf); err != nil {
+				return
+			}
+			if _, err := targetConn.Write(buf); err != nil {
+				return
+			}
+		}
+		Relay(conn, targetConn)
+		return
+	}
+
 	stream, err := c.openStreamFast(ctx)
 	if err != nil {
 		log.Printf("[MirageClient] openStream failed: %v", err)
@@ -596,7 +724,9 @@ func (c *Client) handleLocalConn(ctx context.Context, conn net.Conn) {
 		}
 	}
 
-	Relay(conn, stream)
+	c.activeConns.Add(1)
+	defer c.activeConns.Add(-1)
+	Relay(&countingConn{Conn: conn, up: &c.bytesUp, down: &c.bytesDown}, stream)
 }
 
 func handleSOCKS5Handshake(r *bufio.Reader, w io.Writer) (string, uint16, func() error, error) {
