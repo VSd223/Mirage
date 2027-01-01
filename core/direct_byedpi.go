@@ -282,14 +282,20 @@ func (c *desyncConn) Write(p []byte) (int, error) {
 	switch c.strat {
 	case StratTLSRec1:
 		records := splitTLSRecord(p, 1)
-		return writeChunked(c.Conn, records, 0)
+		if _, err := writeChunked(c.Conn, records, 0); err != nil {
+			return 0, err
+		}
+		return len(p), nil
 	case StratTLSRecSNI:
 		splitAt := 1
 		if sniOffset > 5 {
 			splitAt = sniOffset - 5 // offset relative to TLS record payload
 		}
 		records := splitTLSRecord(p, splitAt)
-		return writeChunked(c.Conn, records, 0)
+		if _, err := writeChunked(c.Conn, records, 0); err != nil {
+			return 0, err
+		}
+		return len(p), nil
 	case StratSplit2:
 		if _, err := c.Conn.Write(p[:2]); err != nil {
 			return 0, err
@@ -314,7 +320,10 @@ func (c *desyncConn) Write(p []byte) (int, error) {
 			splitAt = sniOffset - 5
 		}
 		records := splitTLSRecord(p, splitAt)
-		return writeChunked(c.Conn, records, delay)
+		if _, err := writeChunked(c.Conn, records, delay); err != nil {
+			return 0, err
+		}
+		return len(p), nil
 	default:
 		return c.Conn.Write(p)
 	}
